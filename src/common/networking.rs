@@ -1,9 +1,5 @@
-
-use std::{
-    ptr,
-    process::Command,
-    net::Ipv4Addr
-};
+use std::{ net::Ipv4Addr, ptr};
+use ipconfig::{Adapter, IfType, OperStatus};
 use windows::Win32::{
         Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR},
         NetworkManagement::IpHelper::{
@@ -11,6 +7,34 @@ use windows::Win32::{
         },
         Networking::WinSock::{AF_INET, SOCKADDR_IN},
     };
+
+pub fn get_physical_network_adapters() -> Result<Vec<Adapter>, ipconfig::error::Error> {
+
+    let mut adapters: Vec<Adapter> = Vec::new();
+
+    for adapter in ipconfig::get_adapters()? {
+        let if_type = adapter.if_type();
+        let name = adapter.friendly_name().to_lowercase();
+        let desc = adapter.description().to_lowercase();
+
+        let skip_keywords = [
+            "virtual", "vethernet", "hyper-v", "virtualbox", "vpn", "loopback", "tap", "microsoft km-test"
+        ];
+        if skip_keywords.iter().any(|k| name.contains(k) || desc.contains(k)) {
+            continue;
+        }
+
+        if if_type == IfType::EthernetCsmacd || if_type == IfType::Ieee80211 {
+            if let Some(mac) = adapter.physical_address() {
+                if mac[4] != 0 && adapter.oper_status() == OperStatus::IfOperStatusUp {
+                    adapters.push(adapter);
+                }
+            }
+        }
+    }
+
+    Ok(adapters)
+}
 
 fn get_default_gateway_ip() -> windows::core::Result<Option<Ipv4Addr>> {
     unsafe {

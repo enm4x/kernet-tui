@@ -22,7 +22,7 @@ pub struct Stats {
 
 #[derive(Serialize, Deserialize, Debug)]
 pub enum Action {
-    Start,
+    Start(Config),
     Stop,
     Quit,
 }

@@ -1,15 +1,12 @@
-use std::sync::atomic::Ordering;
+use std::{net::IpAddr, sync::atomic::Ordering};
 
 use ratatui::{
-    widgets::{Paragraph, Block, Borders, List, ListItem},
-    text::{Line, Span},
-    style::{Color, Modifier, Style},
-    layout::Alignment,
+    layout::{Alignment, Constraint, Direction, Layout, Rect}, style::{Color, Modifier, Style}, text::{Line, Span, Text}, widgets::{Block, Borders, Cell, List, ListItem, Paragraph, Row, Table}
 };
 
 use crate::{
     shared::{core_config::Config, stats_data::WorkingLoopData},
-    tui::data::{ActiveWindow, Setting, SettingKind, SettingsView}
+    tui::{data::{ActiveWindow, Setting, SettingKind, SettingsView}, logger::UiLogs}
 };
 
 pub const ASCII_TITLE: &[&str] = &[
@@ -62,17 +59,20 @@ pub fn menu_widget(menu_items: Vec<&'static str>, active_window: &ActiveWindow) 
             )
 }
 
-pub fn stats_widget(live_data: &WorkingLoopData, last_rx_packets_count: &mut u64, last_tx_packets_count: &mut u64) -> Paragraph<'static> {
+pub fn stats_widget(live_data: &WorkingLoopData, last_rx_packets_count: &mut u64, last_tx_packets_count: &mut u64, logger: &mut UiLogs) -> Paragraph<'static> {
 
+    //logger.push(format!("stats_widget drawn"));
     let rx = live_data.rx_packets.load(Ordering::Relaxed);
     let tx = live_data.tx_packets.load(Ordering::Relaxed);
-
+    
     let running = live_data.running.load(Ordering::Relaxed);
     let state = if running {
-       format!(" --- 🟢 Connected to wireguard server ---").to_string() 
+        format!(" --- 🟢 Connected to wireguard server ---").to_string() 
     } else  {
-       format!(" --- 🔴 Disconnected of wireguard server ---").to_string()
+        format!(" --- 🔴 Disconnected of wireguard server ---").to_string()
     };
+
+    //logger.push(format!("shared data content -> rx: {} , tx: {}, isRunning: {}",rx ,tx ,running));
 
     let tx_s :u64 = (tx - *last_tx_packets_count)/1000;
     let rx_s :u64 = (rx - *last_rx_packets_count)/1000;
@@ -83,10 +83,12 @@ pub fn stats_widget(live_data: &WorkingLoopData, last_rx_packets_count: &mut u64
         Line::from(state),
         Line::from(format!("       RX kBytes/s: {} | TX kBytes/s: {}", rx_s, tx_s )),
         Line::from(format!("   Total RX kBytes: {} | Total TX kBytes: {}", rx/1000, tx/1000 )),
+        Line::from(format!("   Ping: {} ", live_data.rtt.load(Ordering::Relaxed) )),
+
     ])
 
     .block(Block::default().borders(Borders::ALL).title(" Stats 📊 ").border_style(Style::default().fg(Color::Cyan)))
-    .alignment(Alignment::Left)
+    .alignment(Alignment::Center)
 }
 
 pub fn info_widget(status: &str) -> Paragraph<'_> {
@@ -166,7 +168,12 @@ pub fn widget_settings<'a>(
                 SettingKind::List(options, selected_idx) => {
                     for (oi, opt) in options.iter().enumerate() {
                         let checked = if oi == *selected_idx { "x" } else { " " };
-                        let text = format!("{} [{}] ", opt, checked);
+                        let ipv4_addr = match opt.ip_addresses().first() {
+                                Some(IpAddr::V4(v4)) => format!("{}", v4), // prints just the IPv4 address
+                                _ => { format!("empty")},
+                            };
+
+                        let text = format!("[{}] {} @ {} ", checked, opt.friendly_name(), ipv4_addr);
 
                         let style = if is_selected_row && oi == ui_state.active {
                             Style::default()
@@ -207,66 +214,6 @@ pub fn widget_settings<'a>(
         .highlight_style(Style::default().fg(Color::Rgb(209, 28, 235)))
 }
 
-// pub fn widget_settings<'a>(
-//     settings: &Vec<Setting>,
-//     active_window: &ActiveWindow,
-//     open: bool
-// ) -> List<'a> {
-//     let items: Vec<ListItem> = settings
-//         .iter()
-//         .enumerate()
-//         .map(|(i, setting)| {
-//             let mut spans = vec![Span::styled(
-//                 format!("{:<25}", setting.label),
-//                 Style::default().fg(Color::Yellow),
-//             )];
-
-//             match &setting.kind {
-//                 SettingKind::Modifiable(val) => {
-//                                 spans.push(Span::raw(val.clone()));
-//                             }
-//                 SettingKind::List(options, idx) => {
-//                                 let current = options.get(*idx).unwrap_or(&"");
-//                                 spans.push(Span::raw(format!("{} ▼", current)));
-//                             }
-//                 SettingKind::Array(bytes) => {
-//                 // Format as MAC-like hex string: "00:1A:2B:3C:4D:5E"
-//                 let mac_str = bytes
-//                     .iter()
-//                     .map(|b| format!("{:02X}", b))
-//                     .collect::<Vec<_>>()
-//                     .join(":");
-//                     spans.push(Span::raw(mac_str));
-//                 }
-//             }
-
-//             let line = Line::from(spans);
-
-//                 ListItem::new(line).style(
-//                     Style::default()
-//                         .fg(Color::White)
-//                         .add_modifier(Modifier::BOLD),
-//                 )
-
-//         })
-//         .collect();
-
-//     List::new(items)
-//         .block(
-//             Block::default()
-//                 .title("Settings")
-//                 .borders(Borders::ALL)
-//                 .border_style(if *active_window == ActiveWindow::Settings {
-//                     Style::default().fg(Color::Rgb(209, 28, 235))
-//                 } else {
-//                     Style::default().fg(Color::Cyan)
-//                 }),
-//         )
-//         .highlight_symbol("-> ")
-//         .highlight_style(Style::default().fg(Color::Rgb(209, 28, 235)))
-// }
-
-
 pub fn display_config<'a>(cfg: Config, active_window: &ActiveWindow) -> List<'a>{
     let nic_mac_str = cfg.nic_mac_address
                     .iter()
@@ -304,40 +251,3 @@ pub fn display_config<'a>(cfg: Config, active_window: &ActiveWindow) -> List<'a>
         .highlight_style(Style::default().fg(Color::Rgb(209, 28, 235)))
 }
 
-
-
-pub struct ChoiceSetting<'a> {
-    pub label: &'a str,
-    pub choices: Vec<&'a str>,
-    pub selected: usize, // which choice is "checked"
-    pub active: usize,   // which choice is currently highlighted by arrow keys
-}
-
-pub fn render_choice_setting<'a>(setting: &ChoiceSetting, is_focused: bool) -> List<'a> {
-    let mut spans: Vec<Span<'_>> = vec![
-        Span::styled(
-            format!("{}: ", setting.label),
-            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
-        ),
-    ];
-
-    for (i, choice) in setting.choices.iter().enumerate() {
-        let checked = if i == setting.selected { "x" } else { " " };
-        let text = format!("{} [{}] ", choice, checked);
-
-        let style = if i == setting.active && is_focused {
-            Style::default()
-                .bg(Color::Yellow)
-                .fg(Color::Black)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(Color::White)
-        };
-
-        spans.push(Span::styled(text, style));
-    }
-
-    List::new(spans)
-    .block(Block::default().borders(Borders::ALL))
-
-}

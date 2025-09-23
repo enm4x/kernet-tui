@@ -3,32 +3,29 @@ mod shared;
 mod tui;
 
 use crate::{
-    shared::{
-    core_config::{read_and_set_config, Config}, 
-    named_pipe::{recv_message, send_message, Action, ActionResult, Message, Stats}, 
+    common::networking::get_physical_network_adapters, shared::{
+    core_config::{read_config_file, update_config}, 
+    named_pipe::{recv_message, send_message, Action, ActionResult, Message}, 
     shared_memory::{open_shared_memory, SharedMemoryReader}, 
-    stats_data::{print_analysis, WorkingLoopData}
-    },
-    tui::{data::build_settings_view, logger::{self, UiLogs}}
+    stats_data::print_analysis
+    }, tui::{data::build_settings_view, logger::UiLogs}
 };
 
 use crate::tui::{
-    data::{get_settings_vec, ActiveWindow, Setting, SettingKind},
+    data::{ActiveWindow, SettingKind},
     widget::{info_widget, logs_widget, menu_widget, stats_widget, title_widget, widget_settings, ASCII_TITLE}
 };
 
 use std::{
-    collections::VecDeque,
-    sync::{ Arc, atomic::{AtomicBool, Ordering} },
-    time::Instant,
-    io, process::Command, time::Duration,
+    io, process::Command, sync::{ atomic::{AtomicBool, Ordering}, Arc, RwLock }, time::{Duration, Instant}
 };
 
+use ipconfig::Adapter;
 use ratatui::widgets::{ListState};
 use tokio::{
     io::AsyncWriteExt,
     net::windows::named_pipe::ClientOptions,
-    sync::mpsc,
+    sync::{mpsc},
     time
 };
 
@@ -68,7 +65,6 @@ async fn main() -> Result<(), std::io::Error> {
 
     println!("worker.exe found at: {}", core_exe_path.display());
 
-    let adapters: Vec<&'static str> = vec!["eth0", "wlan0", "lo"];
     let mut ui_logs: UiLogs = UiLogs::new(100); // keep last 200 lines
 
     let mut child: std::process::Child = Command::new("cmd")
@@ -76,9 +72,12 @@ async fn main() -> Result<(), std::io::Error> {
         .spawn()
         .expect("Failed to spawn daemon.exe");
 
-    let cfg = read_and_set_config(&mut ui_logs);
-    //let mut settings: Vec<Setting> =  get_settings_vec(cfg.clone());
-    let mut settings_view = build_settings_view(cfg.clone());
+    let adapters: Vec<Adapter> = get_physical_network_adapters().unwrap();
+    
+    let cfg = Arc::new(RwLock::new(read_config_file(&mut ui_logs)));
+    let cfg_for_thread = Arc::clone(&cfg);
+    
+    let mut settings_view = build_settings_view(cfg.read().unwrap().clone(), &adapters);
     
     time::sleep(Duration::from_millis(200)).await;
 
@@ -109,8 +108,8 @@ async fn main() -> Result<(), std::io::Error> {
 
     // Spawn async task to handle sending messages
     tokio::spawn(async move {
-
-        let _ = send_message(&mut client, &Message::Config(cfg.clone())).await;
+        let cfg_clone = cfg_for_thread.read().unwrap().clone();
+        let _ = send_message(&mut client, &Message::Config(cfg_clone)).await;
         loop {
             tokio::select! {
                 Some(action) = rx_action.recv() => {
@@ -197,8 +196,6 @@ async fn main() -> Result<(), std::io::Error> {
     let mut active_window = ActiveWindow::Menu;
     let mut settings_open = false;
     let mut edit_mode = false;
-    let mut dropdown_open = false;
-    let mut input_buffer = Input::default();
 
     while running.load(Ordering::Acquire) {
         let mut needs_redraw = false;
@@ -215,7 +212,6 @@ async fn main() -> Result<(), std::io::Error> {
             if let Event::Key(key) = event::read()? {
                 if key.kind == KeyEventKind::Press {
                     let selected_row = settings_view.list_state.selected().unwrap_or(0);
-
                     match key.code {    
                         KeyCode::Up => {
                             match active_window {
@@ -235,7 +231,7 @@ async fn main() -> Result<(), std::io::Error> {
                                 },
                             }
                             needs_redraw = true;
-                        },
+                        }
                         KeyCode::Down => {
                             match active_window {
                                 ActiveWindow::Menu => {
@@ -295,27 +291,31 @@ async fn main() -> Result<(), std::io::Error> {
                                     if let Some(i) = settings_view.list_state.selected() {
                                         match &mut settings_view.settings[i].kind {
                                             SettingKind::Modifiable(val) => { 
-                                                 if !edit_mode {
-                                                    input_buffer = Input::from(val.clone());
-                                                    edit_mode = true;
-                                                } else {
-                                                    *val = input_buffer.value().to_string();
-                                                    edit_mode = false;
+                                                edit_mode = !edit_mode;
+                                                if !edit_mode {
+                                                    status_message = format!("updated {}", settings_view.settings[i].label);
+                                                    //update_config(&mut cfg.write().unwrap(), &settings_view);
                                                 }
                                             }
-                                            SettingKind::List(_, index) => {
+                                            SettingKind::List(adapters, index) => {
                                                *index = settings_view.ui_states[i].active;
+
+                                                let name = adapters.get(*index).unwrap().friendly_name().to_string().clone();
+                                                ui_logs.push(format!("new selected adapter name: {}",  name));
+                                                cfg.write().unwrap().network_adapter_name = name;
                                             }
                                             SettingKind::Array(bytes) => { 
                                                 ui_logs.push(format!("Selected settings: {}",  &settings_view.settings[i].label));
                                             },
-                                        }   
+                                        }
+                                        
+                                        update_config(&mut cfg.write().unwrap(), &settings_view);
                                     }
-                                },
+                                }
                                 ActiveWindow::Menu => {
                                     if let Some(i) = menu_state.selected() {
                                         match menu_items[i].trim() {
-                                            "Start" => { let _ = tx_action.send(Action::Start); }
+                                            "Start" => { let _ = tx_action.send(Action::Start(cfg.read().unwrap().clone())); }
                                             "Stop" => { let _ = tx_action.send(Action::Stop);}
                                             "Stats" => { print_analysis(unsafe { &*shm.as_ptr() }, &mut ui_logs); }
                                             "Settings" => { display_settings = true; active_window = ActiveWindow::Settings}
@@ -328,7 +328,7 @@ async fn main() -> Result<(), std::io::Error> {
                                             }
                                         }
                                     }
-                                },
+                                }
                             }                            
                             needs_redraw = true;
                         }
@@ -338,9 +338,8 @@ async fn main() -> Result<(), std::io::Error> {
                                 ActiveWindow::Settings => ActiveWindow::Menu,
                             };
                             needs_redraw = true;
-                        },
-                        KeyCode::Esc => 
-                        {
+                        }
+                        KeyCode::Esc => {
                             match active_window {
                                 ActiveWindow::Settings => {
                                     if settings_open {
@@ -356,15 +355,17 @@ async fn main() -> Result<(), std::io::Error> {
                         }
                         _ => {
                             if edit_mode {
-                                // Pass key events to tui-input for inline editing
-                                input_buffer.handle_event(&Event::Key(key));
                                 if let Some(idx) = settings_view.list_state.selected() {
                                     if let SettingKind::Modifiable(val) = &mut settings_view.settings[idx].kind {
-                                        *val = input_buffer.value().to_string();
+                                        // Wrap the actual string in an Input temporarily
+                                        // so we can use tui-input's editing logic directly on it
+                                        let mut input = tui_input::Input::from(val.clone());
+                                        input.handle_event(&Event::Key(key));
+                                        *val = input.value().to_string();
                                     }
                                 }
                                 needs_redraw = true;
-                            } 
+                            }
                         }
                     }
                 }
@@ -378,7 +379,6 @@ async fn main() -> Result<(), std::io::Error> {
         }
 
         if needs_redraw {
-            // Time to refresh the hot window (e.g., stats from shared memory)
             terminal.draw(|f| {
                 let size = f.size();
 
@@ -387,10 +387,11 @@ async fn main() -> Result<(), std::io::Error> {
                 let right_chunks = right_split.split(main_chunks[1]);
                 
                 f.render_widget(title_widget(), chunks[0]);
-                f.render_widget(stats_widget(unsafe { &*shm.as_ptr() }, &mut last_rx_packets_count, &mut last_tx_packets_count), right_chunks[0]);
+                f.render_widget(stats_widget(unsafe { &*shm.as_ptr() }, &mut last_rx_packets_count, &mut last_tx_packets_count, &mut ui_logs), right_chunks[0]);
                 f.render_stateful_widget(menu_widget(menu_items.clone(), &active_window), main_chunks[0], &mut menu_state);            
 
                 if display_settings {
+                    
                     f.render_stateful_widget(widget_settings(&settings_view, &active_window), right_chunks[1], &mut settings_view.list_state);
                 }
                 else {
